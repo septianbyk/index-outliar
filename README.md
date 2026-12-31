@@ -10,3 +10,11 @@ Hanya membaca data Vega (`~/vega/futures/data` atau `--data`).
 - Probabilitas rezim memakai filter maju dari bar yang sudah tutup.
 - Funding dihitung. Market impact, antrean, partial fill, dan margin belum.
 - Bobot komponen dianggap tetap selama history.
+
+## Jalan 24 jam
+
+    ./install.sh
+    .venv/bin/python dashboard.py
+    journalctl -u gap-model -f
+
+Untuk mengulang dari nol: `sudo systemctl stop gap-model; rm results.sqlite3*; sudo systemctl start gap-model`.

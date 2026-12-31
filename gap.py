@@ -54,7 +54,7 @@ def leg_weights(components, known):
     return w
 
 
-def main():
+def main(argv=None, model=None, cursor=None, records=None):
     here = os.path.expanduser("~/vega/futures/data")  # hanya dibaca
     ap = argparse.ArgumentParser()
     ap.add_argument("--data", default=here)
@@ -73,14 +73,19 @@ def main():
     ap.add_argument("--stop-bps", type=float, default=30.0)
     ap.add_argument("--cache", default="hist")
     ap.add_argument("--log-minutes", type=float, help="rentang dalam menit, menggantikan --hours")
-    a = ap.parse_args()
+    ap.add_argument("--since-us", type=int)
+    ap.add_argument("--until-us", type=int)
+    ap.add_argument("--entry-from-us", type=int, default=0)
+    ap.add_argument("--entry-to-us", type=int, default=2 ** 62)
+    a = ap.parse_args(argv)
+    cursor = {} if cursor is None else cursor
 
     con = duckdb.connect()
     con.execute("SET memory_limit='1GB'; SET threads=1")
     snaps = load_snapshots(os.path.join(a.data, "index"), a.index)
     # Jam yang masih punya berkas log dibaca dari log; jam sebelumnya dari Parquet. Tidak ada baris ganda.
     hours = a.log_minutes / 60 if a.log_minutes else a.hours
-    since = time.time_ns() // 1000 - int(hours * 3600e6)
+    since = a.since_us or time.time_ns() // 1000 - int(hours * 3600e6)
     assets = {x for r in snaps for c in r["components"] for x in c[:2]}
     names = {p + x + "USDT" for x in assets for p in ("", "1000")} | {a.index}
     log_dir = os.path.join(a.data, "log")
@@ -105,7 +110,8 @@ def main():
         parts.append("SELECT %s FROM tail" % cols)
     if not parts:
         sys.exit("tidak ada data di log maupun Parquet untuk rentang itu")
-    con.execute("CREATE TABLE src AS " + " UNION ALL ".join(parts))
+    con.execute("CREATE TABLE src AS SELECT * FROM (" + " UNION ALL ".join(parts) + ") WHERE recv_us < %d"
+                % (a.until_us or 2 ** 62))
     src = "src"
     first, last, n = con.execute("SELECT min(recv_us), max(recv_us), count(*) FROM src").fetchone()
     if not n:
@@ -187,8 +193,10 @@ def main():
 
     stamps, hist_dev = regime.history(a.index, w, int(t[-1]), a.train_days + (t[-1] - t[0]) / 86400e6,
                                       int(a.window_min), a.cache)
-    train = hist_dev[stamps <= t[0]]
-    phi, var, P = regime.fit(train)
+    if model:
+        phi, var, P = (np.array(model[k]) for k in ("phi", "var", "P"))
+    else:
+        phi, var, P = regime.fit(hist_dev[stamps <= t[0]])
     good = [k for k in range(2) if regime.half_life(phi[k]) * 60 <= a.max_hold_s]
     if len(good) != 1:
         print("WARN %d rezim lolos syarat half-life; filter %s" % (len(good), "tidak menyaring" if good else "memblokir semua"))
@@ -226,8 +234,10 @@ def main():
         d = d_ms * 1000
         _, sell_d, buy_d = spreads(t + d)
         for name, gated in (("tanpa filter", False), ("filter rezim", True)):
-            pnl, size, i, stuck = [], [], 0, 0
-            while i < len(t):
+            key = "%d|%d" % (d_ms, gated)
+            pnl, size, stuck = [], [], 0
+            i = int(np.searchsorted(t, max(a.entry_from_us, cursor.get(key, 0))))
+            while i < len(t) and t[i] < a.entry_to_us:
                 sd = side[i]
                 if sd == 0 or (gated and not p_now[i] >= a.p_enter):
                     i += 1
@@ -247,10 +257,20 @@ def main():
                     j += 1
                 if j >= len(t):
                     stuck += 1
+                    cursor[key] = int(t[-1])
+                    if records is not None:
+                        records.append((d_ms, int(gated), int(t[i]), None, int(sd), None, None, None, None, "stuck"))
                     break
                 paid = funding_cost(sd, t[i] + d, t[j] + d)
                 pnl.append((sd * (exit_px[j] - entry) - cost - paid) * 1e4)
                 size.append(capacity(sd, t[i] + d))
+                cursor[key] = int(t[j]) + step
+                if records is not None:
+                    reason = ("reversi" if sd * (mid[j] - mean[j]) >= 0 else
+                              "stop" if sd * (mid[j] - mid[i]) * 1e4 <= -a.stop_bps else
+                              "waktu" if j - i >= hold else "rezim")
+                    records.append((d_ms, int(gated), int(t[i]), int(t[j]), int(sd), float(pnl[-1]),
+                                    float(paid * 1e4), float(size[-1]), float(p_now[i]), reason))
                 i = j + 1
             head = "jeda %3d ms %s:" % (d_ms, name)
             if pnl:
@@ -261,6 +281,8 @@ def main():
                          np.max(np.maximum.accumulate(curve) - curve), min(pnl), np.median(size), stuck))
             else:
                 print("%s 0 trade, belum tertutup %d" % (head, stuck))
+    last_p = p_now[-1]
+    return dict(dev=float(dev[-1]), prob=float(last_p), at=int(t[-1]), legs=len(w), cost=float(cost * 1e4))
 
 
 if __name__ == "__main__":

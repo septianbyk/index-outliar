@@ -1,3 +1,5 @@
 duckdb
 numpy
 pandas
+plotext==5.3.2
+rich
